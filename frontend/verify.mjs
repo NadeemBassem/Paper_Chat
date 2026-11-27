@@ -1,0 +1,46 @@
+import {chromium} from 'playwright';
+import {spawn} from 'node:child_process';
+import fs from 'node:fs';
+const root='/downloads/paperchat';
+const backend=spawn(root+'/backend/.venv/bin/python',['-m','uvicorn','app.main:create_app','--factory','--host','127.0.0.1','--port','8000'],{cwd:root+'/backend',env:{...process.env,DATA_DIR:'/tmp/paperchat-visual',PROVIDER:'fixture',MAX_DISTANCE:'0.95'},stdio:['ignore',fs.openSync('/tmp/paperchat-api.log','w'),fs.openSync('/tmp/paperchat-api-error.log','w')]});
+const frontend=spawn(process.execPath,[root+'/frontend/node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5173'],{cwd:root+'/frontend',stdio:['ignore',fs.openSync('/tmp/paperchat-vite.log','w'),fs.openSync('/tmp/paperchat-vite-error.log','w')]});
+let browser;
+try {
+ for(let i=0;i<100;i++){try{if((await fetch('http://127.0.0.1:8000/api/health')).ok&&(await fetch('http://127.0.0.1:5173')).ok)break}catch{}await new Promise(r=>setTimeout(r,200))}
+ browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+ const context=await browser.newContext({viewport:{width:1365,height:950},recordVideo:{dir:root+'/demo/recordings',size:{width:1365,height:950}}});
+ const page=await context.newPage();
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.goto('http://127.0.0.1:5173');
+ await page.getByText('Offline fixture mode.',{exact:true}).waitFor();
+ await page.getByPlaceholder('Add a PDF to get started').waitFor();
+ await page.screenshot({path:root+'/demo/01-desktop-empty.png',fullPage:true});
+ await page.waitForTimeout(1600);
+ await page.locator('input[type=file]').setInputFiles(root+'/demo/team-handbook.pdf');
+ await page.locator('.doc strong').waitFor();
+ await page.waitForTimeout(1800);
+ await page.getByLabel('Your question').fill('What is the annual leave allowance?');
+ await page.getByLabel('Send message').click();
+ await page.locator('.sources details').first().waitFor();
+ await page.locator('.sources summary').first().click();
+ await page.screenshot({path:root+'/demo/02-desktop-answer.png',fullPage:true});
+ await page.waitForTimeout(4000);
+ await page.reload();await page.locator('.sources details').first().waitFor();
+ await page.getByLabel('Your question').fill('And when does the office open?');await page.getByLabel('Send message').click();
+ await page.locator('.message.assistant').nth(1).waitFor();await page.waitForTimeout(3000);
+ await page.getByRole('button',{name:'General chat',exact:true}).click();
+ await page.getByLabel('Your question').fill('Hello, can you explain RAG?');await page.getByLabel('Send message').click();
+ await page.getByText('[FIXTURE, NOT AN LLM] API wiring works.',{exact:false}).waitFor();
+ await page.waitForTimeout(2600);
+ if(await page.locator('.message').count()!==2)throw new Error('General mode leaked document turns');
+ await page.getByRole('button',{name:'Ask documents',exact:true}).click();
+ if(await page.locator('.message').count()!==4)throw new Error('Document history did not return');
+ await page.getByRole('button',{name:'General chat',exact:true}).click();
+ await page.setViewportSize({width:390,height:844});
+ await page.screenshot({path:root+'/demo/03-mobile.png',fullPage:true});
+ const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth);
+ console.log(JSON.stringify({pageErrors:errors,mobileOverflow:overflow,messages:await page.locator('.message').count()}));
+ if(errors.length||overflow)throw new Error('UI verification failed');
+ await page.close();await context.close();
+ console.log('VIDEO',await page.video().path());
+} finally {if(browser)await browser.close();const exited=p=>new Promise(resolve=>{if(p.exitCode!==null||p.signalCode!==null)resolve();else p.once('exit',resolve)});const b=exited(backend),f=exited(frontend);backend.kill('SIGTERM');frontend.kill('SIGTERM');await Promise.all([b,f]);}
